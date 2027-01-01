@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "baseline": "2027-01-01",
+  "total": 1725,
+  "target": 1092,
+  "institutions": 64,
+  "rules": {
+    "met": 89,
+    "moma": 25,
+    "exhibition": 294,
+    "cleveland": 29,
+    "ng": 22,
+    "nga": 56,
+    "louvre": 26,
+    "picasso": 197,
+    "mfab": 27,
+    "dali": 193,
+    "mia": 22,
+    "pin": 25,
+    "lacma": 26,
+    "barnes": 53,
+    "walters": 8
+  },
+  "generated_at": null,
+  "results": {}
+}

@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""OIAE source monitor. Fetches public sources, never treats HTTP 200 as exhibition proof."""
+import argparse, concurrent.futures, dataclasses, datetime as dt, json, re, threading, time, unicodedata, urllib.parse, urllib.request, urllib.robotparser, urllib.error, subprocess, tempfile
+from pathlib import Path
+from zoneinfo import ZoneInfo
+from html.parser import HTMLParser
+
+ROOT=Path(__file__).resolve().parents[1]
+AGENT='OIAE-Monitor/1.0 (public museum-catalogue status checker)'
+MAX_BYTES=16*1024*1024
+SKIP={'head','script','style','noscript','svg','nav','footer','aside','template'}
+VOID={'area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr'}
+RULES={
+ 'picasso':r'\b(?:oeuvre|œuvre) exposee\b\s*[:\-]?\s*(?:hotel sale|salle|niveau|etage)[^\n]{0,110}',
+ 'dali':r'\b(?:currently\s+)?on view\b',
+ 'nga':r'\bon view\s*[:\-]?\s*(?:west building|east building|gallery|sculpture garden)[^\n]{0,110}',
+ 'barnes':r'\bon view\s*[:\-]?\s*room\s+\d+[^\n]{0,75}',
+ 'louvre':r'\bcurrently on display at the musee du louvre\s*(?:salle|room)\s+\w+',
+ 'moma':r'\b(?:new )?on view\s*[:\-]?\s*(?:moma,?\s*)?(?:floor\s+\d+|gallery\s+\d+|sculpture garden|\d+\s+(?:north|south))[^\n]{0,90}',
+ 'mia':r'\bon view in gallery\s+\d+',
+ 'ng':r'(?:\bon display\s*[:\-]?\s*(?:in\s+)?room\s+\d+|\broom\s+\d+\s+(?:on display|in the gallery))',
+ 'lacma':r'(?:\b(?:currently )?on view\b\s*[:\-]?\s*(?:at|in|bcam|david geffen|ahmanson|resnick|art of the|gallery)[^\n]{0,100}|\bcurrent location\s*[:\-]?\s*(?:bcam|david geffen|gallery)[^\n]{0,100})',
+ 'pin':r'(?:\b(?:ausgestellt|zu sehen|standort|raum)\s*[:\-]?\s*(?:in\s+)?(?:og|eg|ug|saal|raum|aussenanlage)[^\n]{0,80}|\b(?:og|eg|ug)\s*->\s*saal\s+[ivx\d]+)',
+ 'mfab':r'\b(?:on display|on view|currently exhibited)\s*[:\-]?\s*(?:in\s+)?(?:gallery|room|first floor|ground floor|permanent exhibition|cabinet)[^\n]{0,100}',
+ 'walters':r'\bon view\b\s*[:\-]?\s*(?:at\s+|in\s+)?(?:charles street|centre street|hackerman|[a-z]+ floor|gallery|chamber of wonders)[^\n]{0,100}',
+}
+NEGATIVE=r'\b(?:not (?:currently )?on (?:view|display)|not currently displayed|off view|not on exhibition|currently not exhibited|oeuvre non exposee|non exposee|nicht ausgestellt|nicht zu sehen|no expuest[oa]|no se expone|non esposto|niet te zien)\b'
+HISTORY=r'\b(?:provenance|exhibition history|historique des expositions|bibliographie|bibliography|related works|you may also like|more works|installation views|artwork history|anciennes? appartenance)\b'
+GENERIC_TITLE={'untitled','sin titulo','sans titre','ohne titel','still life','nature morte','portrait','retrato','drawing','study','etude','composition','self portrait','autoportrait'}
+def norm(s):
+    s=unicodedata.normalize('NFKD',str(s or '').casefold()).replace('œ','oe').replace('æ','ae')
+    return re.sub(r'\s+',' ',''.join(c for c in s if not unicodedata.combining(c))).strip()
+def tokens(s):
+    return re.sub(r'[^a-z0-9]+',' ',norm(s)).strip()
+def contains(text,term):
+    t=tokens(term)
+    return bool(t and re.search(r'(?<![a-z0-9])'+re.escape(t)+r'(?![a-z0-9])',tokens(text)))
+def title_variants(t):
+    t=tokens(t); return {t,re.sub(r'^(?:the|a|an|le|la|les|l|el|los|las|un|une|der|die|das) ','',t)}
+def title_pos(text,r):
+    # Approximate order after normalization. Never use navigation or historical material.
+    nt=norm(text)
+    for t in sorted(title_variants(r['title']),key=len,reverse=True):
+        if not t: continue
+        p=re.search(r'(?<!\w)'+r'[\W_]+'.join(map(re.escape,t.split()))+r'(?!\w)',nt)
+        if p: return p.start(),p.end()
+    return None
+def artist_match(text,artist):
+    a=tokens(artist)
+    # Surname plus other token, or distinctive single-word name, not generic first names.
+    words=[x for x in a.split() if len(x)>2 and x not in ('de','del','los','las','the','and','der','van','von')]
+    if not words:return False
+    return contains(text,a) or (len(words)>1 and contains(text,words[-1]) and any(contains(text,w) for w in words[:-1])) or (len(words)==1 and len(words[0])>=5 and contains(text,words[0]))
+@dataclasses.dataclass
+class Page:
+    text:str
+    links:set
+    url:str
+    error:str=''
+class Parser(HTMLParser):
+    def __init__(self,url):
+        super().__init__(convert_charrefs=True); self.url=url; self.parts=[];self.links=set();self.hidden=[] 
+    def handle_starttag(self,tag,attrs):
+        a=dict(attrs)
+        if tag not in VOID and (tag in SKIP or 'hidden' in a or a.get('aria-hidden')=='true' or re.search(r'display\s*:\s*none',a.get('style','') or '',re.I)): self.hidden.append(tag)
+        if self.hidden:return
+        if tag in ('p','div','li','dt','dd','h1','h2','h3','h4','section','br','tr','main'):self.parts.append('\n')
+        if tag=='a' and a.get('href'): self.links.add(urllib.parse.urljoin(self.url,a['href']))
+    def handle_endtag(self,tag):
+        if self.hidden:
+            if tag==self.hidden[-1]:self.hidden.pop()
+            return
+        if tag in ('p','div','li','td','dt','dd','section','h1','h2','h3','h4','tr'):self.parts.append('\n')
+    def handle_data(self,d):
+        if not self.hidden:self.parts.append(d+' ')
+def clean_text(s): return re.sub(r'\s+',' ',s).strip()
+def parse_html(raw,url):
+    p=Parser(url); p.feed(raw); return Page(clean_text(''.join(p.parts)),p.links,url)
+def public_url(url):
+    p=urllib.parse.urlparse(url)
+    return p.scheme=='https' and bool(p.hostname) and p.username is None and p.password is None and '.' in p.hostname and not re.fullmatch(r'[\d.]+',p.hostname)
+class Fetcher:
+    def __init__(self, browser=False):
+        self.cache={}; self.locks={}; self.guard=threading.Lock();self.robot={};self.browser=browser;self.last={}
+    def hostlock(self,host):
+        with self.guard:return self.locks.setdefault(host,threading.Lock())
+    def allowed(self,url):
+        p=urllib.parse.urlparse(url); host=p.netloc
+        if host not in self.robot:
+            robot=urllib.robotparser.RobotFileParser(); robot.set_url(f'{p.scheme}://{host}/robots.txt')
+            try:
+                req=urllib.request.Request(robot.url,headers={'User-Agent':AGENT})
+                with urllib.request.urlopen(req,timeout=12) as res:robot.parse(res.read(256000).decode('utf-8','replace').splitlines())
+                self.robot[host]=robot
+            except urllib.error.HTTPError as e:self.robot[host]=False if e.code in (401,403,429) else (True if e.code in (404,410) else False)
+            except Exception:self.robot[host]=False
+        v=self.robot[host];return v if isinstance(v,bool) else v.can_fetch(AGENT,url)
+    def fetch(self,url,kind='html'):
+        url=urllib.parse.urldefrag(url)[0]
+        if not public_url(url):return Page('',set(),url,'URL no admitida')
+        key=(url,kind); host=urllib.parse.urlparse(url).netloc
+        with self.hostlock(host):
+            if key in self.cache:return self.cache[key]
+            if not self.allowed(url): v=Page('',set(),url,'Acceso no autorizado por robots.txt o no comprobable')
+            else:
+                time.sleep(max(0,0.65-(time.monotonic()-self.last.get(host,0))))
+                try:
+                    req=urllib.request.Request(url,headers={'User-Agent':AGENT,'Accept':'application/json' if kind=='json' else 'text/html,application/pdf;q=0.9,*/*;q=0.1'})
+                    with urllib.request.urlopen(req,timeout=26) as res:
+                        final=res.geturl(); ct=res.headers.get('Content-Type',''); raw=res.read(MAX_BYTES+1)
+                    if len(raw)>MAX_BYTES:raise ValueError('Respuesta excesiva')
+                    if not public_url(final) or urllib.parse.urlparse(final).hostname!=urllib.parse.urlparse(url).hostname:raise ValueError('Redirección a otro dominio; revisión manual')
+                    if kind=='json':v=json.loads(raw)
+                    elif 'pdf' in ct or raw.startswith(b'%PDF'):
+                        with tempfile.NamedTemporaryFile(suffix='.pdf') as f:
+                            f.write(raw); f.flush(); output=subprocess.check_output(['pdftotext','-layout',f.name,'-'],timeout=25).decode('utf-8','replace')
+                        v=Page(clean_text(output),set(),final)
+                    else:v=parse_html(raw.decode('utf-8','replace'),final)
+                except Exception as e:v=Page('',set(),url,str(e)[:160])
+                self.last[host]=time.monotonic()
+            self.cache[key]=v; return v
+    def rendered_dali(self, url):
+        # Independent opt-in browser process; no login, cookies, bot evasion or CAPTCHA solving.
+        if not self.browser:return Page('',set(),url,'Ficha dinámica: navegador no habilitado')
+        host=urllib.parse.urlparse(url).netloc
+        with self.hostlock(host):
+            if not self.allowed(url):return Page('',set(),url,'Robots.txt impide la consulta')
+            try:
+                from playwright.sync_api import sync_playwright
+                with sync_playwright() as pw:
+                    browser=pw.chromium.launch(headless=True)
+                    page=browser.new_page(user_agent=AGENT)
+                    page.route('**/*',lambda route: route.abort() if route.request.resource_type in ('image','media','font') else route.continue_())
+                    page.goto(url,wait_until='domcontentloaded',timeout=25000)
+                    try:page.get_by_text(re.compile(r'\b(?:on view|not on view|off view)\b',re.I)).first.wait_for(timeout=7000)
+                    except Exception:pass
+                    if urllib.parse.urlparse(page.url).hostname!=urllib.parse.urlparse(url).hostname:raise ValueError('Redirección externa')
+                    v=parse_html(page.content(),page.url);browser.close();return v
+            except Exception as e:return Page('',set(),url,str(e)[:160])
+def result(state,reason,source,**extra):return dict(state=state,reason=reason,source=source,**extra)
+def valid_gallery(value):
+    s=norm(value);return bool(s and s not in ('none','unknown','n/a','not on view','off view','storage','not on display') and not re.search(NEGATIVE,s))
+def api(r,f,day):
+    k=r['key'].split(':',1)[1]; rule=r['rule']
+    if rule=='met':
+        url='https://collectionapi.metmuseum.org/public/collection/v1/objects/'+k
+        obj=f.fetch(url,'json'); idkey='objectID'; loc='GalleryNumber'; title='title'
+    elif rule=='cleveland':
+        url='https://openaccess-api.clevelandart.org/api/artworks/'+k
+        obj=f.fetch(url,'json'); obj=obj.get('data',{}) if isinstance(obj,dict) else obj; idkey='id';loc='current_location';title='title'
+    else:
+        url='https://api.artic.edu/api/v1/artworks/'+k+'?fields=id,title,is_on_view,gallery_title,gallery_id'
+        obj=f.fetch(url,'json');obj=obj.get('data',{}) if isinstance(obj,dict) else obj;idkey='id';loc='gallery_title';title='title'
+    if isinstance(obj,Page):return result('error',obj.error,url)
+    if not isinstance(obj,dict) or str(obj.get(idkey))!=k or not (title_variants(r['title'])&title_variants(obj.get(title,''))):
+        return result('review','Identidad de ficha no reconfirmada',url)
+    if rule=='chicago' and obj.get('is_on_view') is False:return result('off_view','El catálogo marca is_on_view=false',url)
+    gallery=obj.get(loc)
+    if loc not in obj:return result('review','Campo de ubicación ausente',url)
+    if not valid_gallery(gallery):return result('review','El catálogo no proporciona una sala vigente',url)
+    if rule=='chicago' and obj.get('is_on_view') is not True:return result('review','Estado de exhibición no explícito',url)
+    return result('confirmed','Sala indicada explícitamente por la API',url,gallery=('Sala '+str(gallery) if rule=='met' else str(gallery)),checked=day)
+def object_page(r,p,day):
+    if p.error:return result('error',p.error,p.url)
+    # Use only the principal object's detail preceding provenance/related works.
+    source=norm(p.text); pos=title_pos(source,r)
+    key=r['key'].split(':',1)[1]
+    if r['rule'] in ('picasso','dali') and not contains(source,key):
+        return result('review','Número de inventario no localizado en la ficha',p.url)
+    if not pos or not artist_match(source[:min(len(source),pos[1]+1600)],r['artist']):
+        return result('review','Título o autor no localizado en la ficha principal',p.url)
+    window=source[max(0,pos[0]-220):pos[1]+1600]
+    history=re.search(HISTORY,window)
+    if history:window=window[:history.start()]
+    neg=re.search(NEGATIVE,window)
+    if neg:return result('off_view','La ficha indica que no está expuesta',p.url)
+    # Museum-specific patterns only; a generic gallery nav or collection reference is insufficient.
+    pattern=RULES[r['rule']]
+    m=re.search(pattern,window)
+    if not m:return result('review','Sin indicador inequívoco de exposición o sala',p.url)
+    if r['rule']=='dali':
+        # The catalogue status and existing accession identify the individual work.
+        if not re.search(r'\b(?:location|ubicacion|gallery|wing|j[gz]-|on view)\b',window):return result('review','Ubicación no interpretable',p.url)
+    # A specific location can be updated by APIs; HTML preserves original only if matched or avoids asserting stale room.
+    return result('confirmed','Indicador de exposición en la ficha individual',p.url,checked=day,gallery=None)
+MONTHS=[
+ 'january enero janvier januar gennaio janeiro januari','february febrero fevrier februar febbraio fevereiro februari','march marzo mars marz maart marco','april abril avril aprile aprile','may mayo mai maggio maio mei','june junio juin juni giugno junho','july julio juillet juli luglio julho','august agosto aout augustus','september septiembre septembre settembre setembro','october octubre octobre oktober ottobre outubro','november noviembre novembre novembro','december diciembre decembre dezember dicembre dezembro']
+def date_found(text,date):
+    d=dt.date.fromisoformat(date); y=d.year; mo=d.month; n=d.day
+    words=set(MONTHS[mo-1].split());words|={w[:3] for w in words if len(w)>3}; m='(?:'+'|'.join(map(re.escape,sorted(words,key=len,reverse=True)))+')'
+    # Full numeric or written date; require the year near the date (same-year omitted start is deliberately unresolved).
+    patterns=[rf'\b{y}[-/.]0?{mo}[-/.]0?{n}\b',rf'\b0?{n}[./-]0?{mo}[./-]{y}\b',rf'\b0?{mo}/0?{n}/{y}\b',rf'\b0?{n}(?:st|nd|rd|th|er|\.)?\s+(?:de\s+)?{m}\.?\s*(?:de\s+)?[,]?\s*{y}\b',rf'\b{m}\.?\s+0?{n}(?:st|nd|rd|th)?[,]?\s+{y}\b']
+    return any(re.search(p,norm(text)) for p in patterns)
+def same_site(a,b):
+    # exact host or subdomain of same obvious registrable host, not arbitrary cross-site association.
+    a=urllib.parse.urlparse(a).hostname or '';b=urllib.parse.urlparse(b).hostname or ''
+    a=a.removeprefix('www.');b=b.removeprefix('www.')
+    return a==b or a.endswith('.'+b) or b.endswith('.'+a)
+def linked(page,url):
+    clean=lambda x:urllib.parse.unquote(urllib.parse.urldefrag(x)[0]).rstrip('/')
+    return any(clean(l)==clean(url) for l in page.links)
+def exhibition(r,f,day):
+    if r.get('end') and day>r['end']:return result('ended','Fecha de clausura documentada superada',r.get('evidence') or r['url'])
+    if r.get('start') and day<r['start']:return result('review','Exposición todavía no inaugurada',r.get('evidence') or r['url'])
+    urls=list(dict.fromkeys([r['evidence'],r['url']]))
+    pages=[f.fetch(u) for u in urls]
+    valid=[p for p in pages if not p.error]
+    if not valid:return result('error','Fuentes inaccesibles',urls[0])
+    ex=r.get('exhibition') or r.get('gallery','')
+    title_generic=bool(title_variants(r['title']) & GENERIC_TITLE)
+    for event in valid:
+        # Dates and event title must be published together by the source, not provided solely by OIAE.
+        if not ex or not contains(event.text,ex) or not date_found(event.text,r['start']) or not date_found(event.text,r['end']):continue
+        if re.search(r'\b(?:exhibition (?:has been )?cancell?ed|exposition annulee|exposicion cancelada|ausstellung abgesagt|closed early|clausura anticipada)\b',norm(event.text)):
+            return result('review','Posible cancelación o cierre anticipado: requiere revisión',event.url)
+        for obj in valid:
+            if not same_site(event.url,obj.url):continue
+            # A directly linked object or checklist with its title and author, or exact title/author in the event.
+            if title_generic:continue
+            pos=title_pos(obj.text,r)
+            if not pos:continue
+            region=norm(obj.text)[max(0,pos[0]-350):pos[1]+350]
+            if not artist_match(region,r['artist']):continue
+            if obj.url!=event.url and not linked(event,obj.url) and not contains(obj.text,ex):continue
+            return result('confirmed','Programa vigente y obra identificada en fuente de la exposición',event.url,checked=day)
+    return result('review','No se han verificado conjuntamente fechas, programa y obra identificada',urls[0])
+def check(r,f,day):
+    if r.get('end') and day>r['end']:return result('ended','Fecha de clausura documentada superada',r.get('evidence') or r['url'])
+    rule=r['rule']
+    if rule in ('met','cleveland','chicago'):return api(r,f,day)
+    if rule=='exhibition':return exhibition(r,f,day)
+    page=f.fetch(r['url']); ans=object_page(r,page,day)
+    if rule=='dali' and ans['state'] in ('review','error') and not page.error and f.browser:
+        rendered=f.rendered_dali(r['url']); ans=object_page(r,rendered,day)
+    return ans
+def main():
+    p=argparse.ArgumentParser();p.add_argument('--browser',action='store_true');p.add_argument('--limit',type=int);p.add_argument('--rule');p.add_argument('--workers',type=int,default=10);a=p.parse_args()
+    man=json.loads((ROOT/'data/monitor-manifest.json').read_text())
+    path=ROOT/'data/monitor-status.json'
+    previous=json.loads(path.read_text()) if path.exists() else {}
+    day=dt.datetime.now(ZoneInfo('Europe/Madrid')).date().isoformat()
+    tasks=[r for r in man['records'] if not a.rule or r['rule']==a.rule]
+    if a.limit:tasks=tasks[:a.limit]
+    f=Fetcher(a.browser);out=dict(previous.get('results',{})); lock=threading.Lock()
+    def work(r):
+        try:o=check(r,f,day)
+        except Exception as e:o=result('error',str(e)[:160],r['url'])
+        old=out.get(r['key'],{}); o['attempted']=day
+        if o['state']=='confirmed':o['last_confirmed']=o['checked'];o['last_gallery']=o.get('gallery')
+        elif o['state'] in ('error','review') and old.get('state') not in ('off_view','ended'):
+            if old.get('last_confirmed'):o['last_confirmed']=old['last_confirmed'];o['last_gallery']=old.get('last_gallery')
+        # Retain decisive negatives until a new explicit confirmation; no error can resurrect a removed object.
+        if o['state'] in ('review','error') and (old.get('state') in ('off_view','ended') or old.get('blocked')):
+            o['blocked']=True
+        if o['state'] in ('off_view','ended'):o['blocked']=True
+        with lock:out[r['key']]=o
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1,min(16,a.workers))) as ex:
+        for i,_ in enumerate(ex.map(work,tasks),1):
+            if i%50==0:print(f'{i}/{len(tasks)}',flush=True)
+    metadata={k:v for k,v in man.items() if k!='records'}
+    final={**metadata,'generated_at':dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'),'results':{r['key']:out[r['key']] for r in man['records'] if r['key'] in out}}
+    temp=path.with_suffix('.tmp');temp.write_text(json.dumps(final,ensure_ascii=False,separators=(',',':'))+'\n');temp.replace(path)
+    from collections import Counter
+    print(Counter(x['state'] for x in final['results'].values()),flush=True)
+if __name__=='__main__':main()

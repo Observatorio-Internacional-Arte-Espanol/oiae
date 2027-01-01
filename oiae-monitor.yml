@@ -1,0 +1,68 @@
+name: OIAE · Comprobación diaria y publicación
+on:
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+  push:
+    paths:
+      - 'index.html'
+      - 'scripts/oiae_monitor.py'
+      - 'scripts/test_monitor.py'
+      - 'data/monitor-manifest.json'
+      - '.github/workflows/oiae-monitor.yml'
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+concurrency:
+  group: oiae-monitor-pages
+  cancel-in-progress: false
+jobs:
+  monitor:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 115
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Preparar lector de catálogos y PDF
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y poppler-utils
+          python -m pip install playwright==1.51.0
+          python -m playwright install --with-deps chromium
+      - name: Pruebas de los criterios
+        run: python -m unittest discover -s scripts -p 'test_*.py'
+      - name: Comprobar fuentes
+        run: python scripts/oiae_monitor.py --browser
+      - name: Guardar última revisión
+        run: |
+          git config user.name "OIAE Monitor"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/monitor-status.json
+          if ! git diff --cached --quiet; then
+            git commit -m "OIAE: revisión institucional diaria"
+            git push
+          fi
+      - name: Preparar archivo de publicación
+        run: |
+          mkdir -p _site/data
+          cp index.html _site/index.html
+          cp data/monitor-status.json _site/data/monitor-status.json
+          if [ -f CNAME ]; then cp CNAME _site/CNAME; fi
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+  deploy:
+    needs: monitor
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Publicar revisión
+        id: deployment
+        uses: actions/deploy-pages@v4
