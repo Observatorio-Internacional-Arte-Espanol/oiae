@@ -41,3 +41,49 @@ class MonitorTest(unittest.TestCase):
         for txt in ['23 January 2027','January 23, 2027','23 janvier 2027','23.01.2027','23 de enero de 2027','2027-01-23']:
             self.assertTrue(m.date_found(txt,'2027-01-23'),txt)
 if __name__=='__main__':unittest.main()
+
+class ExpandedTest(unittest.TestCase):
+    def test_detroit(self):
+        r={'key':'detroit:1','rule':'detroit','title':'Still Life','artist':'Juan Gris'}
+        p=m.Page('Still Life 1916 Juan Gris On View in Modern, Cubism, Level 2, North Wing',set(),'https://dia.org/collection/still-life/47166')
+        self.assertEqual(m.object_page(r,p,DAY)['state'],'confirmed')
+        p.text='Still Life Juan Gris Not on view'
+        self.assertEqual(m.object_page(r,p,DAY)['state'],'off_view')
+        p.text='Still Life Juan Gris collection of the museum'
+        self.assertEqual(m.object_page(r,p,DAY)['state'],'review')
+    def test_orsay(self):
+        r={'key':'orsay:1','rule':'orsay','title':'Miroir mural','artist':'Antoni Gaudi'}
+        p=m.Page('Miroir mural Antoni Gaudi Niveau médian, Salle 65 Display the map Artwork location',set(),'https://www.musee-orsay.fr/en/artworks/miroir-mural-121917')
+        self.assertEqual(m.object_page(r,p,DAY)['state'],'confirmed')
+        p.text='Miroir mural Antoni Gaudi Exhibition history Niveau médian, Salle 65 Artwork location'
+        self.assertEqual(m.object_page(r,p,DAY)['state'],'review')
+    def test_visitor_route(self):
+        u='https://sculpturepark.art/Collections/Sculpture-Trail/Lake-Trail'
+        r={'key':'oiae:1','title':'Tao II','artist':'Cristóbal Gabarrón','gallery':'Lake Trail','check_urls':[u]}
+        p=m.Page('Lake Trail You will encounter works by Cristobal Gabarron. Stops on the Lake Trail Tao I Tao II Tao III Next trail',set(),u)
+        self.assertEqual(m.visitor_route(r,Fake({u:p}),DAY)['state'],'confirmed')
+        p.text='Lake Trail You will encounter works by Cristobal Gabarron. Stops on the Lake Trail Tao I Tao III Next trail'
+        self.assertEqual(m.visitor_route(r,Fake({u:p}),DAY)['state'],'review')
+    def test_route_no_confirm_history(self):
+        u='https://museum.example/route';r={'key':'x:1','title':'Blue Bird','artist':'Pablo Picasso','gallery':'Main Court','check_urls':[u]}
+        p=m.Page('Blue Bird Pablo Picasso Main Court was displayed in 2010',set(),u)
+        self.assertEqual(m.visitor_route(r,Fake({u:p}),DAY)['state'],'review')
+        p.text='Prominently displayed in Main Court is Blue Bird by Pablo Picasso'
+        self.assertEqual(m.visitor_route(r,Fake({u:p}),DAY)['state'],'confirmed')
+    def test_nagasaki(self):
+        u='https://www.nagasaki-museum.jp/exhibition/current-exhibition'; v='https://www.nagasaki-museum.jp/archives/exhibition_post/31190';w='https://www.nagasaki-museum.jp/checklist.pdf'
+        r={'key':'nagasaki:A2i0246','gallery':'Sala 5','url':w,'evidence':v}
+        a=m.Page('Current exhibitions',{v},u);b=m.Page('Collection show',{w},v);c=m.Page('A2i0246',set(),w)
+        self.assertEqual(m.nagasaki_list(r,Fake({u:a,v:b,w:c}),DAY)['state'],'confirmed')
+        a.links=set()
+        self.assertEqual(m.nagasaki_list(r,Fake({u:a,v:b,w:c}),DAY)['state'],'review')
+    def test_end_only(self):
+        u='https://museum.example/exhibition'
+        r={'key':'x:1','title':'Blue Bird','artist':'Pablo Picasso','exhibition':'Picasso – Bacon','end':'2027-01-31','url':u,'evidence':u}
+        p=m.Page('Picasso – Bacon. October 4, 2026 – January 31, 2027. Blue Bird by Pablo Picasso.',set(),u)
+        self.assertEqual(m.exhibition(r,Fake({u:p}),DAY)['state'],'confirmed')
+        p.text='Picasso – Bacon. January 20, 2027 – January 31, 2027. Blue Bird by Pablo Picasso.'
+        self.assertEqual(m.exhibition(r,Fake({u:p}),DAY)['state'],'review')
+        p.text='Picasso – Bacon. Until January 31, 2027. Blue Bird by Pablo Picasso.'
+        self.assertEqual(m.exhibition(r,Fake({u:p}),DAY)['state'],'review')
+        self.assertEqual(m.exhibition(r,Fake({u:p}),'2027-02-01')['state'],'ended')

@@ -11,6 +11,18 @@ MAX_BYTES=16*1024*1024
 SKIP={'head','script','style','noscript','svg','nav','footer','aside','template'}
 VOID={'area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr'}
 RULES={
+ # Individual records, based on the institution's published status/location labels.
+ 'detroit':r'\bon view\s+in\s+[^\n]{3,110}',
+ 'kimbell':r'\bon view\b',
+ 'orsay':r'\b(?:niveau\s+(?:median|superieur|inferieur|0|1|2|3|5)|level\s+\d+|rez[- ]de[- ]chaussee)[,\s]*(?:salle|room)\s+\d+\b.{0,100}\b(?:artwork location|display the map|artworks in the same room)\b',
+ 'wallace':r'\blocation\s*[:\-]?\s*(?:great gallery|[a-z]+ gallery|[a-z ]+drawing room|[a-z ]+study|[a-z ]+landing)\b',
+ 'peguy':r'\bon view\s+(?:artist|date|medium|type|credit line)\b',
+ 'nmwa':r'\bon display\b',
+ 'vam':r'\bon display\b\s*[:\-]?\s*(?:in\s+)?(?:room|gallery|ceramics|medieval|renaissance|sacred|europe)\b',
+ 'tate':r'\b(?:on display|on view)\s+(?:at|in)\s+tate\b',
+ 'straat':r'\bnow on view\b',
+ 'generic_object':r'\b(?:currently on (?:display|view)|on (?:display|view)\s*(?:in|at)\s*(?:gallery|room|floor|salle|sala)|currently exhibited|actualmente expuest[oa]|en exposicion actualmente|actuellement exposee?|exposee? en salle)\b',
+
  'picasso':r'\b(?:oeuvre|œuvre) exposee\b\s*[:\-]?\s*(?:hotel sale|salle|niveau|etage)[^\n]{0,110}',
  'dali':r'\b(?:currently\s+)?on view\b',
  'nga':r'\bon view\s*[:\-]?\s*(?:west building|east building|gallery|sculpture garden)[^\n]{0,110}',
@@ -24,7 +36,7 @@ RULES={
  'mfab':r'\b(?:on display|on view|currently exhibited)\s*[:\-]?\s*(?:in\s+)?(?:gallery|room|first floor|ground floor|permanent exhibition|cabinet)[^\n]{0,100}',
  'walters':r'\bon view\b\s*[:\-]?\s*(?:at\s+|in\s+)?(?:charles street|centre street|hackerman|[a-z]+ floor|gallery|chamber of wonders)[^\n]{0,100}',
 }
-NEGATIVE=r'\b(?:not (?:currently )?on (?:view|display)|not currently displayed|off view|not on exhibition|currently not exhibited|oeuvre non exposee|non exposee|nicht ausgestellt|nicht zu sehen|no expuest[oa]|no se expone|non esposto|niet te zien)\b'
+NEGATIVE=r'\b(?:no longer on (?:view|display)|not displayed|not exhibited|not currently visible|nicht in der ausstellung|non esposta|not on show|not (?:currently )?on (?:view|display)|not currently displayed|off view|not on exhibition|currently not exhibited|oeuvre non exposee|non exposee|nicht ausgestellt|nicht zu sehen|no expuest[oa]|no se expone|non esposto|niet te zien)\b'
 HISTORY=r'\b(?:provenance|exhibition history|historique des expositions|bibliographie|bibliography|related works|you may also like|more works|installation views|artwork history|anciennes? appartenance)\b'
 GENERIC_TITLE={'untitled','sin titulo','sans titre','ohne titel','still life','nature morte','portrait','retrato','drawing','study','etude','composition','self portrait','autoportrait'}
 def norm(s):
@@ -142,6 +154,10 @@ def valid_gallery(value):
     s=norm(value);return bool(s and s not in ('none','unknown','n/a','not on view','off view','storage','not on display') and not re.search(NEGATIVE,s))
 def api(r,f,day):
     k=r['key'].split(':',1)[1]; rule=r['rule']
+    if rule=='met_object':
+        match=re.search(r'/search/(\d+)(?:[/?#]|$)',r['url'])
+        if not match:return result('review','Identificador del Met no localizado',r['url'])
+        k=match.group(1);rule='met'
     if rule=='met':
         url='https://collectionapi.metmuseum.org/public/collection/v1/objects/'+k
         obj=f.fetch(url,'json'); idkey='objectID'; loc='GalleryNumber'; title='title'
@@ -178,6 +194,7 @@ def object_page(r,p,day):
     pattern=RULES[r['rule']]
     m=re.search(pattern,window)
     if not m:return result('review','Sin indicador inequívoco de exposición o sala',p.url)
+    if r['rule'] in ('kimbell','straat','nmwa','peguy') and abs(m.start()-min(220,pos[0]))>650:return result('review','Indicador demasiado alejado del título de la ficha',p.url)
     if r['rule']=='dali':
         # The catalogue status and existing accession identify the individual work.
         if not re.search(r'\b(?:location|ubicacion|gallery|wing|j[gz]-|on view)\b',window):return result('review','Ubicación no interpretable',p.url)
@@ -210,7 +227,12 @@ def exhibition(r,f,day):
     title_generic=bool(title_variants(r['title']) & GENERIC_TITLE)
     for event in valid:
         # Dates and event title must be published together by the source, not provided solely by OIAE.
-        if not ex or not contains(event.text,ex) or not date_found(event.text,r['start']) or not date_found(event.text,r['end']):continue
+        if not ex or not contains(event.text,ex) or not date_found(event.text,r['end']):continue
+        if r.get('start'):
+            if not date_found(event.text,r['start']):continue
+        elif not published_current_interval(event.text,r['end'],day):
+            ep=title_pos(norm(event.text),{'title':ex})
+            if not ep or not re.search(CURRENT_EXHIBITION,norm(event.text)[max(0,ep[0]-220):ep[1]+450]):continue
         if re.search(r'\b(?:exhibition (?:has been )?cancell?ed|exposition annulee|exposicion cancelada|ausstellung abgesagt|closed early|clausura anticipada)\b',norm(event.text)):
             return result('review','Posible cancelación o cierre anticipado: requiere revisión',event.url)
         for obj in valid:
@@ -224,12 +246,101 @@ def exhibition(r,f,day):
             if obj.url!=event.url and not linked(event,obj.url) and not contains(obj.text,ex):continue
             return result('confirmed','Programa vigente y obra identificada en fuente de la exposición',event.url,checked=day)
     return result('review','No se han verificado conjuntamente fechas, programa y obra identificada',urls[0])
+
+CURRENT_EXHIBITION=r'\b(?:now on view|currently on view|currently on display|exhibition on view|en cours actuellement|actuellement en cours|exposicion en curso|actualmente en exhibicion|jetzt zu sehen|aktuell zu sehen|em cartaz|in mostra fino)\b'
+ROUTE_STATUS=r'\b(?:on view|currently on display|prominently displayed|on display in|you will encounter|you can see|visitors can see|visitors will find|can be seen|you can discover|can be visited|open to the public|accessible to the public|permanent installation|permanent display|se puede visitar|se puede ver|se encuentra expuest[oa]|expuesta en|expuesto en|se encuentra en la|se encuentra ubicada|ubicada en|visitable|a decouvrir|vous pouvez voir|vous trouverez|est exposee?|est visible|a voir|accessible au public|in situ|in mostra permanente|e esposto|pode ser visitad[oa]|pode ser vist[oa]|esta expost[oa]|zu sehen|offentlich zuganglich)\b'
+ROUTE_REMOVED=r'\b(?:removed|no longer (?:visible|on view|on display|accessible)|destroyed|painted over|retirad[oa]|destruid[oa]|ya no se encuentra|no longer exists|effacee?|demolie?|nicht mehr sichtbar|removid[oa])\b'
+def published_current_interval(text,end,day):
+    # Require explicit start and end dates close together in a published range. 
+    # Require explicit years; abbreviated dates remain nonconclusive.
+    end_date=dt.date.fromisoformat(end)
+    t=norm(text)
+    candidates=[]
+    # Enumerate dates in the previous 18 months (bounded); restrict searches to the vicinity of published end date.
+    # More efficient: find explicit localized dates, then confirm start before today and range connector.
+    names={w:i+1 for i,words in enumerate(MONTHS) for w in words.split()}
+    for w,i in list(names.items()):
+        if len(w)>3:names.setdefault(w[:3],i)
+    namesre='(?:'+'|'.join(map(re.escape,sorted(names,key=len,reverse=True)))+')'
+    pats=[(rf'\b(\d{{1,2}})(?:st|nd|rd|th|er|\.)?\s+(?:de\s+)?({namesre})\.?\s*(?:de\s+)?[,]?\s*(20\d{{2}})\b',False),(rf'\b({namesre})\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?[,]?\s*(20\d{{2}})\b',True)]
+    for pat,reverse in pats:
+        for m in re.finditer(pat,t):
+            a,b,y=m.groups();num,month=(b,a) if reverse else (a,b)
+            try:d=dt.date(int(y),names[month],int(num))
+            except ValueError:continue
+            if end_date-dt.timedelta(days=550)<=d<=end_date:candidates.append((m.start(),m.end(),d))
+    for p,q,start in candidates:
+        if start>dt.date.fromisoformat(day) or start>=end_date:continue
+        for p2,q2,finish in candidates:
+            if finish!=end_date or p2<q or p2-q>35:continue
+            if re.fullmatch(r'\s*(?:[-–—~〜～]|to|through|until|au|al|a|hasta|bis|ate|tot)\s*',t[q:p2]):return True
+    return False
+def title_matches_near(text,r):
+    # A generic title can only identify a work on an object page, or if both author and precise location are nearby.
+    for title in sorted(title_variants(r['title']),key=len,reverse=True):
+        if not title:continue
+        pat=r'(?<!\w)'+r'[\W_]+'.join(map(re.escape,title.split()))+r'(?!\w)'
+        for m in re.finditer(pat,text):
+            yield m.start(),m.end()
+def precise_location(text,gallery):
+    # Require a meaningful location component, not merely "museum", "permanent collection", etc.
+    for part in re.split(r'\s*[·;|]\s*',gallery or ''):
+        v=tokens(part)
+        if len(v)<7 or v in ('collection permanente','coleccion permanente','recorrido permanente','instalacion permanente','arte publico permanente','coleccion','on view','exposicion indicada'):continue
+        if contains(text,v):return True
+    return False
+def visitor_route(r,f,day):
+    urls=r.get('check_urls') or [r['evidence']]
+    pages=[f.fetch(u) for u in urls]
+    valid=[p for p in pages if not p.error]
+    if not valid:return result('error','Itinerario institucional no accesible',urls[0])
+    for p in valid:
+        t=norm(p.text)
+        if not t:continue
+        # These named official visitor guides contain individual installed works, unlike a historic CV or an artist profile.
+        if r['key'].startswith('maeght:') and 'fondation-maeght.com/labyrinthe-miro' in p.url:
+            if artist_match(t,r['artist']) and re.search(r'\b(?:tour itself can be done|visitors can|visit the labyrinth|visiter le labyrinthe)\b',t) and not re.search(ROUTE_REMOVED,t):
+                if any(title not in GENERIC_TITLE and len(title)>5 and contains(t,title) for title in title_variants(r['title'])):
+                    return result('confirmed','Obra citada en itinerario permanente de visita',p.url,checked=day,gallery=r.get('gallery'))
+        if 'sculpturepark.art/collections/sculpture-trail/' in p.url.lower():
+            # Require exact title in stops section and named author in route; not enough to mention a series.
+            stops=re.search(r'\bstops on the (?:lake|forest) trail\b',t)
+            if stops and artist_match(t[:stops.start()],r['artist']) and re.search(r'\b(?:you will encounter|how to walk it|visitors)\b',t[:stops.start()]):
+                listing=t[stops.end():].split('next trail')[0]
+                if not re.search(ROUTE_REMOVED,listing) and contains(listing,r['title']):
+                    return result('confirmed','Obra individual en ruta de visita del parque',p.url,checked=day,gallery=r.get('gallery'))
+        for a,b in title_matches_near(t,r):
+            local=t[max(0,a-320):b+320]
+            if not artist_match(local,r['artist']):continue
+            if re.search(ROUTE_REMOVED,local):continue
+            # Explicit present-tense exhibition/visit signal close to named work; require precise place for public routes.
+            if not re.search(ROUTE_STATUS,local):continue
+            if title_variants(r['title']) & GENERIC_TITLE and not precise_location(local,r.get('gallery')):continue
+            direct=re.search(r'\b(?:on view|currently on display|prominently displayed|on display in|actualmente expuest[oa]|actuellement exposee?|est exposee?|se encuentra expuest[oa])\b',local)
+            if not direct and not precise_location(local,r.get('gallery')):continue
+            if re.search(r'\b(?:was displayed|were displayed|was exhibited|were exhibited|was removed|formerly|previously|exhibition history)\b',local) and not direct:continue
+            return result('confirmed','Obra y presencia indicada en guía institucional de visita',p.url,checked=day,gallery=r.get('gallery') if precise_location(local,r.get('gallery')) else None)
+    return result('review','Itinerario consultado; no acredita individualmente la presencia actual',valid[0].url)
+def nagasaki_list(r,f,day):
+    current='https://www.nagasaki-museum.jp/exhibition/current-exhibition'
+    index=f.fetch(current);event=f.fetch(r['evidence'])
+    if index.error or event.error:return result('error','Programa actual del museo no accesible',current)
+    if not linked(index,r['evidence']):return result('review','Sala no localizada dentro de las exposiciones actuales',current)
+    if not linked(event,r['url']):return result('review','El listado de obras enlazado ha cambiado',r['evidence'])
+    listing=f.fetch(r['url'])
+    if listing.error:return result('error','No se pudo leer listado de inventarios',r['url'])
+    key=r['key'].split(':',1)[1]
+    if not contains(listing.text,key):return result('review','Inventario no localizado en listado vigente',r['url'])
+    return result('confirmed','Inventario en listado de sala enlazado desde programa actual',r['evidence'],checked=day,gallery=r.get('gallery'))
+
 def check(r,f,day):
     if r.get('end') and day>r['end']:return result('ended','Fecha de clausura documentada superada',r.get('evidence') or r['url'])
     rule=r['rule']
-    if rule in ('met','cleveland','chicago'):return api(r,f,day)
-    if rule=='exhibition':return exhibition(r,f,day)
-    page=f.fetch(r['url']); ans=object_page(r,page,day)
+    if rule in ('met','met_object','cleveland','chicago'):return api(r,f,day)
+    if rule in ('exhibition','exhibition_end'):return exhibition(r,f,day)
+    if rule=='visitor_route':return visitor_route(r,f,day)
+    if rule=='nagasaki_list':return nagasaki_list(r,f,day)
+    page=f.fetch((r.get('check_urls') or [r['url']])[0]); ans=object_page(r,page,day)
     if rule=='dali' and ans['state'] in ('review','error') and not page.error and f.browser:
         rendered=f.rendered_dali(r['url']); ans=object_page(r,rendered,day)
     return ans
@@ -255,11 +366,23 @@ def main():
         if o['state'] in ('off_view','ended'):o['blocked']=True
         with lock:out[r['key']]=o
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1,min(16,a.workers))) as ex:
-        for i,_ in enumerate(ex.map(work,tasks),1):
+        futures=[ex.submit(work,r) for r in tasks]
+        for i,done in enumerate(concurrent.futures.as_completed(futures),1):
+            done.result()
             if i%50==0:print(f'{i}/{len(tasks)}',flush=True)
     metadata={k:v for k,v in man.items() if k!='records'}
     final={**metadata,'generated_at':dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'),'results':{r['key']:out[r['key']] for r in man['records'] if r['key'] in out}}
+    # Publish per-institution diagnostics in the same JSON, preserving the existing result structure.
+    summary={}
+    for r in man['records']:
+        v=summary.setdefault(r['institution'],{'tracked':0,'confirmed':0,'review':0,'error':0,'off_view':0,'ended':0,'pending':0})
+        v['tracked']+=1
+        state=final['results'].get(r['key'],{}).get('state','pending')
+        v[state if state in v and state!='tracked' else 'pending']+=1
+    final['institutions_summary']=summary
     temp=path.with_suffix('.tmp');temp.write_text(json.dumps(final,ensure_ascii=False,separators=(',',':'))+'\n');temp.replace(path)
     from collections import Counter
     print(Counter(x['state'] for x in final['results'].values()),flush=True)
+    for key in metadata['rules']:
+        print(key,dict(Counter(out[r['key']]['state'] for r in man['records'] if r['rule']==key and r['key'] in out)),flush=True)
 if __name__=='__main__':main()
