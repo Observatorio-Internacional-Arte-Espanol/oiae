@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """OIAE source monitor. Fetches public sources, never treats HTTP 200 as exhibition proof."""
-import argparse, concurrent.futures, dataclasses, datetime as dt, json, re, threading, time, unicodedata, urllib.parse, urllib.request, urllib.robotparser, urllib.error, subprocess, tempfile
+import hashlib, argparse, concurrent.futures, dataclasses, datetime as dt, json, re, threading, time, unicodedata, urllib.parse, urllib.request, urllib.robotparser, urllib.error, subprocess, tempfile
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from html.parser import HTMLParser
@@ -11,6 +11,11 @@ MAX_BYTES=16*1024*1024
 SKIP={'head','script','style','noscript','svg','nav','footer','aside','template'}
 VOID={'area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr'}
 RULES={
+ 'ngs':r'\bgallery\s*[:\-]?\s*(?:national|modern|portrait)\s*\(on display\)',
+ 'norton':r'\bon view\b',
+ 'ngv':r'\b(?:on display|on view|currently on display)\b.{0,150}\b(?:ngv|gallery|level)\b|\bngv international\b.{0,100}\b(?:level|gallery)\b',
+ 'slam':r'\b(?:on view|on display)\s*[:\-]?\s*(?:in\s+)?(?:gallery|room)\s+\d+\b',
+
  # Individual records, based on the institution's published status/location labels.
  'detroit':r'\bon view\s+in\s+[^\n]{3,110}',
  'kimbell':r'\bon view\b',
@@ -194,7 +199,7 @@ def object_page(r,p,day):
     pattern=RULES[r['rule']]
     m=re.search(pattern,window)
     if not m:return result('review','Sin indicador inequívoco de exposición o sala',p.url)
-    if r['rule'] in ('kimbell','straat','nmwa','peguy') and abs(m.start()-min(220,pos[0]))>650:return result('review','Indicador demasiado alejado del título de la ficha',p.url)
+    if r['rule'] in ('kimbell','straat','nmwa','peguy','norton') and abs(m.start()-min(220,pos[0]))>650:return result('review','Indicador demasiado alejado del título de la ficha',p.url)
     if r['rule']=='dali':
         # The catalogue status and existing accession identify the individual work.
         if not re.search(r'\b(?:location|ubicacion|gallery|wing|j[gz]-|on view)\b',window):return result('review','Ubicación no interpretable',p.url)
@@ -333,12 +338,95 @@ def nagasaki_list(r,f,day):
     if not contains(listing.text,key):return result('review','Inventario no localizado en listado vigente',r['url'])
     return result('confirmed','Inventario en listado de sala enlazado desde programa actual',r['evidence'],checked=day,gallery=r.get('gallery'))
 
+
+def venue_inventory(r,f,day):
+    # This rule is restricted to curated owner-operated artwork pages, with item-specific location and cue.
+    url=r['check_urls'][0];p=f.fetch(url)
+    if p.error:return result('error',p.error,url)
+    text=norm(p.text)
+    if not text or not r.get('location_match') or not r.get('venue_cue'):
+        return result('review','Ficha sin campos de contraste',url)
+    # Exact title and author must occur near each other; check separately the published location and cue.
+    spans=[(a,b) for a,b in title_matches_near(text,r) if artist_match(text[max(0,a-450):b+450],r['artist'])]
+    if not spans:return result('review','No coincide título y autor de la instalación',url)
+    locs=[(a,b) for a,b in title_matches_near(text,{'title':r['location_match']})]
+    for a,b in locs:
+        context=text[max(0,a-300):b+300]
+        if not contains(context,r['venue_cue']) and norm(r['venue_cue']) not in context:
+            # Toranomon page: specific art entry also requires named artist adjacent to precise location.
+            if r['key']!='jp:public:roots' or norm(r['venue_cue']) not in text[:a] or not artist_match(context,r['artist']):continue
+        if re.search(ROUTE_REMOVED,context) or re.search(NEGATIVE,context) or re.search(r'\b(?:not open to the public|closed indefinitely|permanently closed|no access)\b',context):continue
+        # A previous installation described in historical prose is not proof; a labeled current location or present-tense cue is.
+        if r['key']=='jp:public:roots' and not any(abs(a-u)<250 for u,v in spans):continue
+        return result('confirmed','Ubicación vigente indicada en inventario o guía del titular de la instalación',url,checked=day,gallery=r['location_match'],evidence_kind='institutional_location')
+    return result('review','Ubicación actual o señal de visita no localizada',url)
+def document_watch(r,f,day):
+    # The monitor observes identity and changes, but a historical/secondary source never renews an exhibition date.
+    urls=list(dict.fromkeys(r.get('check_urls') or [r['evidence'],r['url']]))
+    observations=[]
+    for url in urls:
+        if not public_url(url):
+            observations.append({'url':url,'state':'unsupported'});continue
+        p=f.fetch(url)
+        if p.error:
+            observations.append({'url':url,'state':'error','reason':p.error});continue
+        text=norm(p.text)
+        if not text:
+            observations.append({'url':url,'state':'empty'});continue
+        snippets=[];identity=False
+        for a,b in title_matches_near(text,r):
+            local=text[max(0,a-250):b+250]
+            if artist_match(local,r['artist']):
+                identity=True; snippets.append(local)
+                if len(snippets)>=3:break
+        if not snippets:
+            # Stable, small fingerprint near a precisely published location, not the entire dynamic page.
+            for part in re.split(r'\s*[·;|]\s*',r.get('gallery','')):
+                if len(tokens(part))<7:continue
+                for a,b in title_matches_near(text,{'title':part}):
+                    local=text[max(0,a-220):b+220]
+                    if artist_match(local,r['artist']):snippets.append(local);break
+        # If identity absent, hash normalized text prefix only for a change signal. No verbatim material persisted.
+        digest=hashlib.sha256(('\n'.join(snippets) if snippets else text[:12000]).encode()).hexdigest()
+        observations.append({'url':p.url,'state':'identity_matched' if identity else 'location_lead' if snippets else 'unmatched','digest':digest,'explicit_removal_mention':any(re.search(ROUTE_REMOVED,x) is not None for x in snippets)})
+    valid=[o for o in observations if o.get('digest')]
+    if not valid:
+        return result('error','Fuentes documentales inaccesibles o sin texto; requiere revisión',urls[0],observations=observations)
+    # For interactive exhibitions without closing date, require the actual named work in the live institutional display listing.
+    if r['rule']=='open_exhibition_watch':
+        p=f.fetch(urls[0])
+        if not p.error:
+            t=norm(p.text)
+            if re.search(r'\b(?:interactive kiosk is open daily|interactive exhibit kiosk|currently on view)\b',t):
+                for a,b in title_matches_near(t,r):
+                    local=t[max(0,a-280):b+280]
+                    if artist_match(local,r['artist']) and re.search(r'\b(?:on display|on view|exhibited|on the kiosk)\b',local) and not re.search(NEGATIVE,local):
+                        return result('confirmed','La exposición digital vigente identifica individualmente la fotografía',p.url,checked=day,observations=observations,evidence_kind='digital_display')
+    matched=any(o.get('state')=='identity_matched' for o in valid)
+    return result('review','Identidad documental localizada; exhibición actual no acreditada' if matched else 'Fuente consultada; identidad o ubicación actual no reconfirmada',valid[0]['url'],observations=observations)
+def annotate_observation_changes(new,old):
+    # Compare identical URL and hash only. An inaccessible or changed source is not proof of withdrawal.
+    previous={o['url']:o.get('digest') for o in old.get('observations',[]) if o.get('digest')}
+    # Preserve latest comparable digest across transient errors.
+    last=dict(old.get('last_observation_digests',{}));last.update(previous)
+    for o in new.get('observations',[]):
+        digest=o.get('digest')
+        if not digest:continue
+        prior=last.get(o['url'])
+        o['changed']=None if prior is None else prior!=digest
+        last[o['url']]=digest
+    if last:new['last_observation_digests']=last
+    new['source_changed']=any(o.get('changed') is True for o in new.get('observations',[]))
+    return new
+
 def check(r,f,day):
     if r.get('end') and day>r['end']:return result('ended','Fecha de clausura documentada superada',r.get('evidence') or r['url'])
     rule=r['rule']
     if rule in ('met','met_object','cleveland','chicago'):return api(r,f,day)
     if rule in ('exhibition','exhibition_end'):return exhibition(r,f,day)
     if rule=='visitor_route':return visitor_route(r,f,day)
+    if rule=='venue_inventory':return venue_inventory(r,f,day)
+    if rule in ('document_watch','open_exhibition_watch'):return document_watch(r,f,day)
     if rule=='nagasaki_list':return nagasaki_list(r,f,day)
     page=f.fetch((r.get('check_urls') or [r['url']])[0]); ans=object_page(r,page,day)
     if rule=='dali' and ans['state'] in ('review','error') and not page.error and f.browser:
@@ -350,13 +438,17 @@ def main():
     path=ROOT/'data/monitor-status.json'
     previous=json.loads(path.read_text()) if path.exists() else {}
     day=dt.datetime.now(ZoneInfo('Europe/Madrid')).date().isoformat()
-    tasks=[r for r in man['records'] if not a.rule or r['rule']==a.rule]
+    all_records=man['records']+man.get('candidate_records',[])
+    tasks=[r for r in all_records if not a.rule or r['rule']==a.rule]
     if a.limit:tasks=tasks[:a.limit]
-    f=Fetcher(a.browser);out=dict(previous.get('results',{})); lock=threading.Lock()
+    f=Fetcher(a.browser);out=dict(previous.get('results',{})); out.update(previous.get('candidate_results',{})); lock=threading.Lock()
     def work(r):
         try:o=check(r,f,day)
         except Exception as e:o=result('error',str(e)[:160],r['url'])
         old=out.get(r['key'],{}); o['attempted']=day
+        o['tier']=r.get('monitor_tier','institutional');o['rule']=r['rule']
+        if 'observations' in o:annotate_observation_changes(o,old)
+        if o['state']=='confirmed' and not o.get('evidence_kind'):o['evidence_kind']='catalogue_or_program'
         if o['state']=='confirmed':o['last_confirmed']=o['checked'];o['last_gallery']=o.get('gallery')
         elif o['state'] in ('error','review') and old.get('state') not in ('off_view','ended'):
             if old.get('last_confirmed'):o['last_confirmed']=old['last_confirmed'];o['last_gallery']=old.get('last_gallery')
@@ -370,8 +462,10 @@ def main():
         for i,done in enumerate(concurrent.futures.as_completed(futures),1):
             done.result()
             if i%50==0:print(f'{i}/{len(tasks)}',flush=True)
-    metadata={k:v for k,v in man.items() if k!='records'}
+    metadata={k:v for k,v in man.items() if k not in ('records','candidate_records')}
     final={**metadata,'generated_at':dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'),'results':{r['key']:out[r['key']] for r in man['records'] if r['key'] in out}}
+    final['candidate_results']={r['key']:out[r['key']] for r in man.get('candidate_records',[]) if r['key'] in out}
+    final['candidate_summary']={'tracked':len(man.get('candidate_records',[])),'confirmed':sum(v.get('state')=='confirmed' for v in final['candidate_results'].values()),'pending':len(man.get('candidate_records',[]))-len(final['candidate_results'])}
     # Publish per-institution diagnostics in the same JSON, preserving the existing result structure.
     summary={}
     for r in man['records']:
@@ -380,9 +474,17 @@ def main():
         state=final['results'].get(r['key'],{}).get('state','pending')
         v[state if state in v and state!='tracked' else 'pending']+=1
     final['institutions_summary']=summary
+    final['review_queue']=[]
+    for r in man['records']:
+        v=final['results'].get(r['key'],{})
+        if v.get('state') not in ('review','error',None):continue
+        if v.get('blocked'):continue
+        final['review_queue'].append({'key':r['key'],'institution':r['institution'],'artist':r['artist'],'title':r['title'],'tier':r.get('monitor_tier','institutional'),'state':v.get('state','pending'),'reason':v.get('reason','Pendiente de primera consulta'),'source':v.get('source') or r['evidence'],'source_changed':bool(v.get('source_changed'))})
+    final['review_queue'].sort(key=lambda row:(not row['source_changed'],row['state']!='error',row['institution'],row['artist'],row['title']))
     temp=path.with_suffix('.tmp');temp.write_text(json.dumps(final,ensure_ascii=False,separators=(',',':'))+'\n');temp.replace(path)
     from collections import Counter
     print(Counter(x['state'] for x in final['results'].values()),flush=True)
+    print('Reacreditación fuera del censo de referencia:',final['candidate_summary'],flush=True)
     for key in metadata['rules']:
         print(key,dict(Counter(out[r['key']]['state'] for r in man['records'] if r['rule']==key and r['key'] in out)),flush=True)
 if __name__=='__main__':main()

@@ -87,3 +87,47 @@ class ExpandedTest(unittest.TestCase):
         p.text='Picasso – Bacon. Until January 31, 2027. Blue Bird by Pablo Picasso.'
         self.assertEqual(m.exhibition(r,Fake({u:p}),DAY)['state'],'review')
         self.assertEqual(m.exhibition(r,Fake({u:p}),'2027-02-01')['state'],'ended')
+
+class CompleteCoverageTest(unittest.TestCase):
+    def test_owner_inventory(self):
+        u='https://owner.example/art/minna'
+        r={'key':'x:1','artist':'Jaume Plensa','title':'Minna','check_urls':[u],'location_match':'Pride Park','venue_cue':'Location:'}
+        p=m.Page('Artist: Jaume Plensa Title: Minna Location: Pride Park, 1809 Meridian Avenue',set(),u)
+        self.assertEqual(m.venue_inventory(r,Fake({u:p}),DAY)['state'],'confirmed')
+        p.text='Artist: Jaume Plensa Title: Minna Location: Pride Park. Removed from location.'
+        self.assertEqual(m.venue_inventory(r,Fake({u:p}),DAY)['state'],'review')
+        p.text='Artist: Jaume Plensa Title: Another sculpture Location: Pride Park'
+        self.assertEqual(m.venue_inventory(r,Fake({u:p}),DAY)['state'],'review')
+    def test_secondary_never_renews(self):
+        u='https://artist.example/portfolio'
+        r={'key':'x:1','artist':'Jaume Plensa','title':'Minna','gallery':'Pride Park','rule':'document_watch','check_urls':[u],'evidence':u,'url':u}
+        p=m.Page('Jaume Plensa Minna on view Pride Park',set(),u)
+        out=m.document_watch(r,Fake({u:p}),DAY)
+        self.assertEqual(out['state'],'review')
+        self.assertNotIn('checked',out)
+        self.assertEqual(out['observations'][0]['state'],'identity_matched')
+        self.assertNotIn('text',out['observations'][0])
+        m.annotate_observation_changes(out,{})
+        self.assertFalse(out['source_changed'])
+        p.text='Jaume Plensa Minna no longer visible Pride Park'
+        upd=m.document_watch(r,Fake({u:p}),DAY)
+        m.annotate_observation_changes(upd,out)
+        self.assertTrue(upd['source_changed'])
+        self.assertEqual(upd['state'],'review')
+        self.assertTrue(upd['observations'][0]['explicit_removal_mention'])
+    def test_hash_stable_after_error(self):
+        a={'observations':[{'url':'https://owner.example','digest':'first'}]}
+        m.annotate_observation_changes(a,{})
+        b={'observations':[{'url':'https://owner.example','state':'error'}]}
+        m.annotate_observation_changes(b,a)
+        c={'observations':[{'url':'https://owner.example','digest':'first'}]}
+        m.annotate_observation_changes(c,b)
+        self.assertFalse(c['source_changed'])
+    def test_broken_document(self):
+        u='https://artist.example/portfolio'
+        r={'key':'x:1','artist':'Jaume Plensa','title':'Minna','gallery':'Pride Park','rule':'document_watch','check_urls':[u],'evidence':u,'url':u}
+        self.assertEqual(m.document_watch(r,Fake({u:m.Page('',set(),u,'HTTP 429')}),DAY)['state'],'error')
+    def test_louvre_url_decoding(self):
+        r={'key':'louvre:1','rule':'louvre','artist':'Pablo Picasso','title':'The Painting'}
+        p=m.Page('The Painting Pablo Picasso Currently on display at the Musée du Louvre Salle 718',set(),'https://collections.louvre.fr/en/ark%3A/53355/cl010064732')
+        self.assertEqual(m.object_page(r,p,DAY)['state'],'confirmed')
