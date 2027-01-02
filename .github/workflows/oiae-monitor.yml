@@ -8,7 +8,11 @@ on:
       - 'index.html'
       - 'scripts/oiae_monitor.py'
       - 'scripts/test_monitor.py'
+      - 'scripts/oiae_history.py'
+      - 'scripts/test_history.py'
       - 'data/monitor-manifest.json'
+      - 'data/intelligence/metodologia-1.0.md'
+      - 'data/intelligence/reference-2027-01-01.json'
       - '.github/workflows/oiae-monitor.yml'
 permissions:
   contents: write
@@ -20,7 +24,7 @@ concurrency:
 jobs:
   monitor:
     if: github.ref_name == github.event.repository.default_branch
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 115
     steps:
       - uses: actions/checkout@v4
@@ -31,19 +35,27 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y poppler-utils
-          python -m pip install --upgrade playwright
+          python -m pip install playwright==1.51.0
           python -m playwright install --with-deps chromium
       - name: Pruebas de los criterios
         run: python -m unittest discover -s scripts -p 'test_*.py'
       - name: Comprobar fuentes
         run: python scripts/oiae_monitor.py --browser
-      - name: Guardar última revisión
+      - name: Archivar observación diaria de inteligencia
+        id: history
+        continue-on-error: true
+        run: python scripts/oiae_history.py
+      - name: Advertencia de archivo
+        if: steps.history.outcome == 'failure'
+        run: echo "::warning::No se ha archivado el corte diario. Se publicará el monitor vigente sin inventar una observación histórica."
+      - name: Guardar última revisión e histórico
         run: |
           git config user.name "OIAE Monitor"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add data/monitor-status.json
+          if [ -d data/intelligence ]; then git add data/intelligence; fi
           if ! git diff --cached --quiet; then
-            git commit -m "OIAE: revisión institucional diaria"
+            git commit -m "OIAE: revisión institucional y archivo diario"
             git push
           fi
       - name: Preparar archivo de publicación
@@ -51,7 +63,10 @@ jobs:
           mkdir -p _site/data
           cp index.html _site/index.html
           cp data/monitor-status.json _site/data/monitor-status.json
-          if [ -f CNAME ]; then cp CNAME _site/CNAME; fi
+          if [ -d data/intelligence ]; then cp -R data/intelligence _site/data/intelligence; fi
+          for f in CNAME 404.html robots.txt .nojekyll; do
+            if [ -f "$f" ]; then cp "$f" _site/"$f"; fi
+          done
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
